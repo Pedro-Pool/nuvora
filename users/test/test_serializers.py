@@ -12,7 +12,7 @@ class RegisterSerializerTest(TestCase):
             "email": "pedro@email.com",
             "first_name": "pedro",
             "last_name": "silva",
-            "password": "password123",
+            "password": "Vento!Azul#7392",
         }
 
         serializer = RegisterSerializer(data=data)
@@ -21,7 +21,7 @@ class RegisterSerializerTest(TestCase):
         user = serializer.save()
 
         self.assertEqual(user.email, "pedro@email.com")
-        self.assertTrue(user.check_password("password123"))
+        self.assertTrue(user.check_password("Vento!Azul#7392"))
         self.assertNotEqual(user.password, "password123")
 
     def test_02(self):
@@ -31,6 +31,51 @@ class RegisterSerializerTest(TestCase):
             "email": "pedro@email.com",
             "password": "123",
         }
+        serializer = RegisterSerializer(data=data)
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("password", serializer.errors)
+
+    def test_03(self):
+        """Test common password is rejected."""
+
+        data = {
+            "email": "pedro@email.com",
+            "first_name": "Pedro",
+            "last_name": "Silva",
+            "password": "password123",
+        }
+
+        serializer = RegisterSerializer(data=data)
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("password", serializer.errors)
+
+    def test_04(self):
+        """Test entirely numeric password is rejected."""
+
+        data = {
+            "email": "pedro@email.com",
+            "first_name": "Pedro",
+            "last_name": "Silva",
+            "password": "12345678",
+        }
+
+        serializer = RegisterSerializer(data=data)
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("password", serializer.errors)
+
+    def test_05(self):
+        """Test password similar to user attributes is rejected."""
+
+        data = {
+            "email": "pedro@email.com",
+            "first_name": "Pedro",
+            "last_name": "Silva",
+            "password": "Pedro1234",
+        }
+
         serializer = RegisterSerializer(data=data)
 
         self.assertFalse(serializer.is_valid())

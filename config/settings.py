@@ -9,7 +9,7 @@ https://docs.djangoproject.com/en/6.1/topics/settings/
 For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
-
+import os
 from pathlib import Path
 from decouple import config
 
@@ -57,6 +57,7 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'rest_framework',
+    'rest_framework_simplejwt.token_blacklist',
 
     'users',
     'products',
@@ -166,15 +167,23 @@ REST_FRAMEWORK = {
     ),
     'DEFAULT_PAGINATION_CLASS': (
         'rest_framework.pagination.PageNumberPagination'
-    ), 'PAGE_SIZE': 10,
+    ),
+    'PAGE_SIZE': 10,
+
+    'DEFAULT_THROTTLE_RATES': {
+        'login': '5/minute',
+    },
 }
 
 
 from datetime import timedelta
 
 SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=15),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
+
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
 }
 
 CELERY_BROKER_URL = config("REDIS_URL", default="redis://127.0.0.1:6379/0")
@@ -188,5 +197,16 @@ CELERY_BEAT_SCHEDULE = {
     'dispatch-checkout-outbox-every-30-seconds':{
         "task":"payments.dispatch_checkout_outbox",
         "schedule":30.0
+    }
+}
+
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+        'LOCATION': os.getenv(
+            'REDIS_URL',
+            'redis://127.0.0.1:6379/1'
+        ),
+        'KEY_PREFIX': 'nuvora',
     }
 }
