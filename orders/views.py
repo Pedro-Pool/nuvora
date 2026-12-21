@@ -24,12 +24,12 @@ class OrderCreateView(APIView):
 
     def post(self, request):
         with transaction.atomic():
-            cart = Cart.objects.filter(user=request.user).first()
+            cart = Cart.objects.select_for_update().filter(user=request.user).first()
 
             if cart is None:
                 return Response({"detail":"Cart not found"}, status=status.HTTP_404_NOT_FOUND)
 
-            cart_item = CartItem.objects.filter(cart=cart).order_by('product_id')
+            cart_item = list(CartItem.objects.select_for_update().filter(cart=cart).order_by('product_id'))
 
             if not cart_item:
                 return Response(
@@ -51,7 +51,12 @@ class OrderCreateView(APIView):
                     )
                 if item.quantity > product.stock:
                     return Response(
-                        {"detail":(f"Insufficient stock for {product.name}", f'Available: {product.stock}')},
+                        {
+                            "detail": (
+                                f"Insufficient stock for {product.name}. "
+                                f"Available: {product.stock}"
+                            )
+                        },
                         status=status.HTTP_400_BAD_REQUEST
                     )
 
@@ -117,7 +122,7 @@ class OrderCanceledView(APIView):
             if any(payment.status == Payment.Status.APPROVED
                    for payment in payments):
                 return Response(
-                    {"detail":"This order has an approved payment and requires a refound"},
+                    {"detail":"This order has an approved payment and requires a refund"},
                     status=status.HTTP_409_CONFLICT)
 
             items = list(order.items.all().order_by("product_id"))
@@ -132,7 +137,7 @@ class OrderCanceledView(APIView):
                         return Response({"detail":"A product from this order no longer exists"},
                                         status=status.HTTP_400_BAD_REQUEST)
 
-                products[product.pk] = product
+                    products[product.pk] = product
 
             for item in items:
                 product = products[item.product_id]

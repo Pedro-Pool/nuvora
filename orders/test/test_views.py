@@ -355,3 +355,90 @@ class OrderCreateViewTests(APITestCase):
         self.assertEqual(order.status, Order.Status.CONFIRMED)
         self.assertEqual(payment.status, Payment.Status.APPROVED)
         self.assertEqual(self.product.stock, 8)
+
+    def test_17(self):
+        """Cannot create an order with an inactive product."""
+
+        self.product.is_active = False
+        self.product.save(update_fields=["is_active"])
+
+        CartItem.objects.create(
+            cart=self.cart,
+            product=self.product,
+            quantity=1,
+        )
+
+        response = self.client.post(self.url, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(Order.objects.count(), 0)
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 10)
+
+        self.assertEqual(CartItem.objects.filter(cart=self.cart).count(), 1)
+
+    def test_18(self):
+        """Cannot create an order when the user has no cart."""
+
+        self.cart.delete()
+
+        response = self.client.post(self.url, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(Order.objects.count(), 0)
+
+    def test_19(self):
+        """Cancelling an order restores stock for multiple products."""
+
+        second_product = Product.objects.create(
+            store=self.store,
+            name="Second Product",
+            description="Another test product",
+            price=Decimal("40.00"),
+            stock=5,
+            is_active=True,
+        )
+
+        order = Order.objects.create(
+            user=self.user,
+            total_amount=Decimal("65.00"),
+            status=Order.Status.PENDING,
+        )
+
+        OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            unit_price=self.product.price,
+            quantity=2,
+        )
+
+        OrderItem.objects.create(
+            order=order,
+            product=second_product,
+            product_name=second_product.name,
+            unit_price=second_product.price,
+            quantity=1,
+        )
+
+        self.product.stock = 8
+        self.product.save(update_fields=["stock"])
+
+        second_product.stock = 4
+        second_product.save(update_fields=["stock"])
+
+        response = self.client.post(
+            f"{self.url}{order.id}/cancel/",
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.product.refresh_from_db()
+        second_product.refresh_from_db()
+        order.refresh_from_db()
+
+        self.assertEqual(self.product.stock, 10)
+        self.assertEqual(second_product.stock, 5)
+        self.assertEqual(order.status, Order.Status.CANCELED)

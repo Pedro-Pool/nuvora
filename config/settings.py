@@ -22,6 +22,9 @@ ASAAS_BASE_URL = config(
     "ASAAS_BASE_URL",
     default="https://api-sandbox.asaas.com/v3",
 )
+
+ASAAS_CHECKOUT_HOST = config("ASAAS_CHECKOUT_HOST", default="sandbox.asaas.com")
+
 ASAAS_SUCCESS_URL = config("ASAAS_SUCCESS_URL")
 ASAAS_CANCEL_URL = config("ASAAS_CANCEL_URL")
 ASAAS_EXPIRED_URL = config("ASAAS_EXPIRED_URL")
@@ -174,3 +177,16 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
 }
 
+CELERY_BROKER_URL = config("REDIS_URL", default="redis://127.0.0.1:6379/0")
+
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_SERIALIZER = "json"
+CELERY_RESULT_SERIALIZER = "json"
+CELERY_TIMEZONE = TIME_ZONE
+
+CELERY_BEAT_SCHEDULE = {
+    'dispatch-checkout-outbox-every-30-seconds':{
+        "task":"payments.dispatch_checkout_outbox",
+        "schedule":30.0
+    }
+}

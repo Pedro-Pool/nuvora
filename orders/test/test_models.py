@@ -107,3 +107,37 @@ class OrderStockConcurrencyTest(APITransactionTestCase):
 
         self.assertEqual(self.product.stock, 0)
         self.assertEqual(Order.objects.count(), 1)
+
+    def test_02(self):
+        """Test concurrent order requests from the same user and cart."""
+
+        barrier = Barrier(2)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            future_a = executor.submit(
+                self.make_order_request,
+                self.user_a,
+                barrier,
+            )
+
+            future_b = executor.submit(
+                self.make_order_request,
+                self.user_a,
+                barrier,
+            )
+
+            status_a = future_a.result(timeout=20)
+            status_b = future_b.result(timeout=20)
+
+        self.product.refresh_from_db()
+
+        cart = Cart.objects.get(user=self.user_a)
+
+        self.assertEqual(
+            sorted([status_a, status_b]),
+            [201, 400],
+        )
+
+        self.assertEqual(self.product.stock, 0)
+        self.assertEqual(Order.objects.filter(user=self.user_a).count(), 1)
+        self.assertEqual(CartItem.objects.filter(cart=cart).count(), 0)

@@ -1,4 +1,7 @@
 import json
+import secrets
+import logging
+import uuid
 
 from django.db import transaction
 from django.http import HttpResponse
@@ -7,15 +10,19 @@ from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework import status
-from rest_framework.authentication import TokenAuthentication
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from decimal import Decimal, InvalidOperation
+from collections import Counter
+from urllib.parse import urlparse
 
 from orders.models import Order
-from .models import Payment, AsaasWebhookEvent
+from .models import Payment, AsaasWebhookEvent, PaymentOutbox
 from .serializers import PaymentSerializer
-from .service import AsaasError, create_asaas_checkout
+from .service import get_asaas_payment_by_checkout_session, AsaasError
+
+logger = logging.getLogger(__name__)
 
 class PaymentListCreateView(APIView):
     permission_classes = [IsAuthenticated]
@@ -26,6 +33,7 @@ class PaymentListCreateView(APIView):
         .select_related("order")
         .order_by("-created_at")
         )
+
         serializer = PaymentSerializer(payments, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -42,7 +50,7 @@ class PaymentListCreateView(APIView):
 
         with transaction.atomic():
             try:
-                order = (Order.objects.select_for_update().get(pk=order_id, user=request.user))
+                order = Order.objects.select_for_update().get(pk=order_id, user=request.user)
             except Order.DoesNotExist:
                 return Response({"detail": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -53,7 +61,7 @@ class PaymentListCreateView(APIView):
                 return Response({"detail": "This order has already been paid"}, status=status.HTTP_400_BAD_REQUEST)
 
             if Payment.objects.filter(order=order, status=Payment.Status.PENDING).exists():
-                return Response({"detail": "A pending payments  already  exist for this order"}, status=status.HTTP_409_CONFLICT)
+                return Response({"detail": "A pending payment already exists for this order"}, status=status.HTTP_409_CONFLICT)
 
             payment = Payment.objects.create(
                 order=order,
@@ -63,23 +71,13 @@ class PaymentListCreateView(APIView):
                 status=Payment.Status.PENDING,
             )
 
-            try:
-                checkout = create_asaas_checkout(payment)
-            except AsaasError:
-                payment.status = Payment.Status.FAILED
-                payment.save(update_fields=["status", "updated_at"])
-
-                return Response(
-                    {"detail": "Unable to create the payment checkout"},
-                    status=status.HTTP_502_BAD_GATEWAY)
+            PaymentOutbox.objects.create(
+                payment=payment, available_at=timezone.now()
+            )
 
             serializer = PaymentSerializer(payment)
-            return Response(
-                {
-                    **serializer.data,
-                    "checkout_url": checkout["checkout_url"],
-                },
-                status=status.HTTP_201_CREATED)
+
+            return Response(serializer.data, status=status.HTTP_202_ACCEPTED)
 
 class PaymentDetailView(APIView):
     permission_classes = [IsAuthenticated]
@@ -110,6 +108,7 @@ class AsaasWebhookEventView(APIView):
     authentication_classes = []
 
     def post(self, request):
+
         expected_token = getattr(
             settings,
             "ASAAS_WEBHOOK_TOKEN",
@@ -117,7 +116,11 @@ class AsaasWebhookEventView(APIView):
         )
         received_token = request.headers.get("asaas-access-token","")
 
-        if not expected_token or received_token != expected_token:
+        if (
+            not expected_token
+            or not received_token
+            or not secrets.compare_digest(received_token, expected_token)
+        ):
             return Response({"detail": "Invalid webhook token"}, status=status.HTTP_401_UNAUTHORIZED)
 
         try:
@@ -137,7 +140,7 @@ class AsaasWebhookEventView(APIView):
         if not isinstance(event_type, str) or not event_type.strip():
             return Response({"detail": "Missing or invalid event type"}, status=status.HTTP_400_BAD_REQUEST)
 
-        if event_type != "CHECKOUT_PAID":
+        if event_type not in ("CHECKOUT_CREATED", "CHECKOUT_PAID"):
             return Response({"detail": "Event ignored"}, status=status.HTTP_200_OK)
 
         checkout = payload.get("checkout") or {}
@@ -147,19 +150,136 @@ class AsaasWebhookEventView(APIView):
 
         checkout_id = checkout.get("id")
 
-        if not isinstance(checkout_id, str):
+        if not isinstance(checkout_id, str) or not checkout_id.strip():
             return Response({"detail": "Missing or invalid checkout ID"}, status=status.HTTP_400_BAD_REQUEST)
 
-        if checkout.get("status") != "PAID":
-            return Response({"detail": "Checkout is not marked as paid"}, status=status.HTTP_400_BAD_REQUEST)
+        external_reference = checkout.get("externalReference")
+
+        if not isinstance(external_reference, str) or not external_reference.strip():
+            return Response(
+                {"detail": "Missing or invalid checkout external reference"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            external_reference_uuid = uuid.UUID(external_reference)
+        except ValueError:
+            return Response({"detail":"Invalid checkout external reference"}, status=status.HTTP_400_BAD_REQUEST)
+
+        expected_checkout_status = {
+            "CHECKOUT_CREATED":"ACTIVE",
+            "CHECKOUT_PAID":"PAID"
+        }
+
+        if checkout.get("status") != expected_checkout_status[event_type]:
+            return Response({"detail": "Checkout status does not match event type"}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            if event_type == 'CHECKOUT_CREATED':
+                payment_lookup = Payment.objects.only(
+                    "id",
+                    "order_id",
+                    "reference",
+                    "provider_checkout_id"
+                ).get(
+                    provider=Payment.Provider.ASAAS,
+                    reference=external_reference_uuid
+                )
+            else:
+                payment_lookup = Payment.objects.only(
+                    "id",
+                    "order_id",
+                    "reference",
+                    "provider_checkout_id"
+                ).get(
+                    provider=Payment.Provider.ASAAS,
+                    provider_checkout_id=checkout_id
+                )
+        except Payment.DoesNotExist:
+            return Response({"detail": "Payment does not exist"}, status=status.HTTP_404_NOT_FOUND)
+
+        if payment_lookup.reference != external_reference_uuid:
+            return Response({"detail": "Checkout external reference mismatch"}, status=status.HTTP_400_BAD_REQUEST)
+
+        if str(payment_lookup.reference) != external_reference:
+            return Response({"detail": "Checkout external reference mismatch"}, status=status.HTTP_400_BAD_REQUEST)
+
+        existing_event = AsaasWebhookEvent.objects.filter(
+            event_id=event_id
+        ).values("event_type", "payment_id", "processed").first()
+
+        if existing_event:
+            if existing_event["event_type"] != event_type:
+                return Response({"detail": "Event detail mismatch"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if (
+                existing_event['payment_id'] is not None
+                and existing_event['payment_id'] != payment_lookup.pk
+            ):
+                return Response({"detail": "Event payment mismatch"}, status=status.HTTP_409_CONFLICT)
+
+            if (
+                existing_event["processed"]
+                and existing_event["payment_id"] == payment_lookup.pk
+            ):
+                return Response({"detail": "Event already processed"}, status=status.HTTP_200_OK)
+
+        asaas_payment_data = None
+
+        if event_type == 'CHECKOUT_PAID':
+            try:
+                asaas_payment_data = get_asaas_payment_by_checkout_session(checkout_id)
+
+            except AsaasError:
+                logger.exception("Failed to retrieve Asaas payment for checkout %s", checkout_id)
+
+                return Response({"detail":"Unable to verify Asaas payment"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        if event_type == 'CHECKOUT_PAID':
+            asaas_payment_id = asaas_payment_data.get("id")
+            asaas_checkout_session = asaas_payment_data.get("checkoutSession")
+            asaas_payment_value = asaas_payment_data.get("value")
+            asaas_payment_status = asaas_payment_data.get("status")
+
+            if (
+                not isinstance(asaas_payment_id, str)
+                or not asaas_payment_id.strip()
+            ):
+                return Response({"detail": "Invalid Asaas payment ID"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if asaas_checkout_session != checkout_id:
+                return Response({"detail": "Asaas checkout session mismatch"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if isinstance(asaas_payment_value, bool):
+                return Response({"detail": "Invalid Asaas payment value"}, status=status.HTTP_400_BAD_REQUEST)
+
+            try:
+                asaas_payment_value = Decimal(str(asaas_payment_value))
+            except (ValueError, TypeError, InvalidOperation):
+                return Response({"detail": "Invalid Asaas payment value"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if not asaas_payment_value.is_finite() or asaas_payment_value <= 0:
+                return Response({"detail": "Invalid Asaas payment value"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if asaas_payment_status != 'CONFIRMED':
+                return Response({"detail": "Asaas payment is not confirmed"}, status=status.HTTP_409_CONFLICT)
 
         with (transaction.atomic()):
-            try:
-                payment_lookup = Payment.objects.only("id", "order_id").get(
-                    provider=Payment.Provider.ASAAS, provider_checkout_id=checkout_id
-                )
-            except Payment.DoesNotExist:
-                return Response({"detail": "Payment not found"}, status=status.HTTP_404_NOT_FOUND)
+            if event_type == "CHECKOUT_CREATED":
+                try:
+                    payment_lookup = Payment.objects.only(
+                        "id", "order_id", "reference", "provider_checkout_id"
+                    ).get(
+                        provider=Payment.Provider.ASAAS, reference=external_reference_uuid
+                    )
+                except Payment.DoesNotExist:
+                    return Response({"detail": "Payment not found"}, status=status.HTTP_404_NOT_FOUND)
+
+            if payment_lookup.reference != external_reference_uuid:
+                return Response({"detail":"Checkout external reference mismatch"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if str(payment_lookup.reference) != external_reference:
+                return Response({"detail":"Checkout external reference mismatch"}, status=status.HTTP_400_BAD_REQUEST)
 
             try:
                 order = Order.objects.select_for_update().get(pk=payment_lookup.order_id)
@@ -167,21 +287,36 @@ class AsaasWebhookEventView(APIView):
                 return Response({"detail": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
 
             try:
-                payment = (
-                    Payment.objects.
-                    select_for_update()
-                    .get(
-                        pk=payment_lookup.pk,
-                        provider=Payment.Provider.ASAAS,
-                        provider_checkout_id=checkout_id
+                if event_type == 'CHECKOUT_CREATED':
+                    payment = (
+                        Payment.objects.select_for_update()
+                        .get(
+                            pk=payment_lookup.pk,
+                            provider=Payment.Provider.ASAAS,
+                            reference=external_reference_uuid
+                        )
                     )
-                )
+                else:
+                    payment = (
+                        Payment.objects.select_for_update()
+                        .get(
+                            pk=payment_lookup.pk,
+                            provider=Payment.Provider.ASAAS,
+                            provider_checkout_id=checkout_id
+                        )
+                    )
             except Payment.DoesNotExist:
                 return Response({"detail": "Payment not found"}, status=status.HTTP_404_NOT_FOUND)
 
+            if (
+                    event_type == 'CHECKOUT_PAID'
+                    and asaas_payment_value != payment.amount
+            ):
+                return Response({"detail": "Asaas payment amount does not match"}, status=status.HTTP_400_BAD_REQUEST)
+
             event, created = AsaasWebhookEvent.objects.get_or_create(
                 event_id=event_id,
-                defaults={"event_type":event_type}
+                defaults={"event_type":event_type, "payment":payment}
             )
 
             event = AsaasWebhookEvent.objects.select_for_update().get(pk=event.pk)
@@ -189,21 +324,163 @@ class AsaasWebhookEventView(APIView):
             if event.event_type != event_type:
                 return Response({"detail":"Event detail mismatch"}, status=status.HTTP_400_BAD_REQUEST)
 
+            if event.payment_id is None:
+                event.payment = payment
+                event.save(update_fields=["payment"])
+            elif event.payment_id != payment.pk:
+                return Response({"detail":"Event payment mismatch"}, status=status.HTTP_409_CONFLICT)
+
             if event.processed:
                 return Response({"detail":"Event already processed"}, status=status.HTTP_200_OK)
 
             if payment.status not in(
-                Payment.Status.PENDING,
-                Payment.Status.APPROVED,
+                    Payment.Status.PENDING,
+                    Payment.Status.APPROVED,
             ):
                 return Response({"detail":"Payment is not eligible for approval"}, status=status.HTTP_409_CONFLICT)
 
-            if order.status == Order.Status.CANCELED:
-                return Response({"detail":"Order is canceled"}, status=status.HTTP_409_CONFLICT)
+            if order.status not in (
+                    Order.Status.PENDING,
+                    Order.Status.CONFIRMED
+            ):
+                return Response({"detail":"Order is not eligible for payment approval"}, status=status.HTTP_409_CONFLICT)
+
+            order_items = list(order.items.values(
+                "product_name",
+                "unit_price",
+                "quantity"
+            ))
+
+            items = checkout.get("items")
+
+            if not isinstance(items, list) or not items:
+                return Response({"detail": "Invalid checkout items"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if len(items) != len(order_items):
+                return Response({"detail": "Checkout items do not match order items"}, status=status.HTTP_400_BAD_REQUEST)
+
+            checkout_total = Decimal("0.00")
+            expected_items = Counter(
+                (
+                    item["product_name"],
+                    item["unit_price"],
+                    item["quantity"]
+                )
+                for item in order_items
+            )
+
+            received_items = Counter()
+
+            try:
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise ValueError
+
+                    quantity = item.get("quantity")
+                    value = item.get("value")
+                    product_name = item.get("name")
+
+                    if not isinstance(product_name, str) or not product_name.strip():
+                        raise ValueError
+
+                    if isinstance(quantity, bool) or isinstance(value, bool):
+                        raise ValueError
+
+                    quantity = Decimal(str(quantity))
+                    value = Decimal(str(value))
+
+                    if (not quantity.is_finite()
+                            or not value.is_finite()
+                            or quantity <= 0
+                            or value <= 0
+                            or quantity != quantity.to_integral_value()
+                    ):
+                        raise ValueError
+
+                    received_items.update([
+                        (
+                            product_name,
+                            value,
+                            int(quantity),
+                        )
+                    ])
+
+                    checkout_total += quantity * value
+
+            except (ValueError, TypeError, InvalidOperation):
+                return Response({"detail": "Invalid checkout item values"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if received_items != expected_items:
+                return Response({"detail":"Checkout items do not match order items"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if checkout_total != payment.amount:
+                return Response({"detail": "Checkout amount does not match payment amount"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if event_type == 'CHECKOUT_CREATED':
+                checkout_link = checkout.get("link")
+
+                if (
+                        not isinstance(checkout_link, str)
+                        or not checkout_link.strip()
+                        or checkout_link != checkout_link.strip()
+                ):
+                    return Response({"detail":"Missing or invalid checkout link"}, status=status.HTTP_400_BAD_REQUEST)
+
+                expected_checkout_host = (
+                        getattr(settings, "ASAAS_CHECKOUT_HOST", "") or ""
+                ).strip().lower()
+
+                parsed_checkout_link = urlparse(checkout_link)
+
+                if (
+                        not expected_checkout_host
+                        or parsed_checkout_link.scheme != 'https'
+                        or parsed_checkout_link.hostname != expected_checkout_host
+                        or parsed_checkout_link.username is not None
+                        or parsed_checkout_link.password is not None
+                ):
+                    return Response({"detail":"Invalid checkout link"}, status=status.HTTP_400_BAD_REQUEST)
+
+                if payment.provider_checkout_id and payment.provider_checkout_id != checkout_id:
+                    return Response({"detail": "Checkout ID mismatch"}, status=status.HTTP_409_CONFLICT)
+
+                if (
+                        payment.provider_checkout_url
+                        and payment.provider_checkout_url != checkout_link
+                ):
+                    return Response({"detail": "Checkout URL mismatch"}, status=status.HTTP_409_CONFLICT)
+
+                payment.provider_checkout_id = checkout_id
+                payment.provider_checkout_url = checkout_link
+                payment.checkout_status = Payment.CheckoutStatus.CREATED
+                payment.checkout_locked_until = None
+
+                payment.save(update_fields=[
+                    "provider_checkout_id",
+                    "provider_checkout_url",
+                    "checkout_status",
+                    "checkout_locked_until",
+                    "updated_at"
+                ])
+
+                event.processed = True
+                event.processed_at = timezone.now()
+                event.save(update_fields=["processed", "processed_at"])
+
+                return Response({"detail":"Checkout creation confirmed"}, status=status.HTTP_200_OK)
+
+            if (
+                    payment.provider_payment_id
+                    and payment.provider_payment_id != asaas_payment_id
+            ):
+                return Response({"detail": "Asaas payment ID mismatch"}, status=status.HTTP_409_CONFLICT)
 
             if payment.status == Payment.Status.PENDING:
                 payment.status = Payment.Status.APPROVED
-                payment.save(update_fields=["status", "updated_at"])
+
+            payment.provider_payment_id = asaas_payment_id
+
+            payment.save(update_fields=["provider_payment_id", "status", "updated_at"])
 
             if order.status == Order.Status.PENDING:
                 order.status = Order.Status.CONFIRMED
