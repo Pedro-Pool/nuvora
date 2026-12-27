@@ -2,7 +2,7 @@ from decimal import Decimal, InvalidOperation
 
 from rest_framework import generics, filters
 from rest_framework.permissions import IsAuthenticated, AllowAny, IsAdminUser
-from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.exceptions import NotFound, ValidationError, PermissionDenied
 
 from .models import Product, Category, Store
 from .serializers import ProductSerializer
@@ -21,7 +21,7 @@ class ProductListCreateView(generics.ListCreateAPIView):
         return [AllowAny()]
 
     def get_queryset(self):
-        queryset = Product.objects.filter(is_active=True).order_by('-created_at')
+        queryset = Product.objects.filter(is_active=True, store__is_active=True).order_by('-created_at')
 
         category_id = self.request.query_params.get('category')
         if category_id:
@@ -61,19 +61,35 @@ class ProductListCreateView(generics.ListCreateAPIView):
         return queryset
 
     def perform_create(self, serializer):
+
         try:
             store = Store.objects.get(owner=self.request.user)
         except Store.DoesNotExist:
             raise NotFound("Store does not exist")
 
+        if not store.is_active:
+            raise PermissionDenied({"detail": "Inactive stores cannot create products"}, code="permission_denied")
+
         serializer.save(store=store)
 
-class ProductDetailView(generics.RetrieveAPIView):
+class ProductDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = ProductSerializer
-    permission_classes = [AllowAny]
+
+    def get_permissions(self):
+        if self.request.method == "GET":
+            return [AllowAny()]
+        return [IsAuthenticated()]
 
     def get_queryset(self):
-        return Product.objects.filter(is_active=True)
+        if self.request.method == 'GET':
+            return Product.objects.filter(is_active=True, store__is_active=True)
+
+        return Product.objects.filter(is_active=True, store__is_active=True, store__owner=self.request.user)
+
+    def perform_destroy(self, instance):
+        instance.is_active = False
+        instance.save(update_fields=['is_active'])
+
 
 class CategoryListCreateView(generics.ListCreateAPIView):
     serializer_class = CategorySerializer

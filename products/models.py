@@ -30,5 +30,13 @@ class Product(models.Model):
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(price__gt=0),
+                name='product_price_gt_zero'
+            )
+        ]
+
     def __str__(self):
         return self.name

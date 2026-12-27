@@ -1,4 +1,5 @@
 from django.test import TestCase
+from django.db import IntegrityError, transaction
 from decimal import Decimal
 from users.models import User
 from stores.models import Store
@@ -84,6 +85,71 @@ class ProductTest(TestCase):
         self.assertEqual(product.category, category)
         self.assertIn(product, category.products.all())
 
+    def test_05(self):
+        """Test product price cannot be zero."""
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Product.objects.create(
+                    store=self.store,
+                    name="Free shirt",
+                    price=Decimal("0.00"),
+                    stock=10,
+                )
+
+    def test_06(self):
+        """Test product price cannot be negative."""
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Product.objects.create(
+                    store=self.store,
+                    name="Negative price shirt",
+                    price=Decimal("-10.00"),
+                    stock=10,
+                )
+
+    def test_07(self):
+        """Test product can have zero stock."""
+
+        product = Product.objects.create(
+            store=self.store,
+            name="Out of Stock Shirt",
+            price=Decimal("50.00"),
+            stock=0,
+        )
+
+        self.assertEqual(product.stock, 0)
+
+    def test_08(self):
+        """Test product cannot have negative stock."""
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Product.objects.create(
+                    store=self.store,
+                    name="Invalid Stock Shirt",
+                    price=Decimal("50.00"),
+                    stock=-1,
+                )
+
+    def test_09(self):
+        """Test deleting a store also deletes its products."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Cascade Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        product_id = product.id
+
+        self.store.delete()
+
+        self.assertFalse(
+            Product.objects.filter(id=product_id).exists()
+        )
+
 class CategoryModelTest(TestCase):
     def test_01(self):
         """Test create category"""
@@ -97,12 +163,13 @@ class CategoryModelTest(TestCase):
         self.assertIsNotNone(category.id)
 
     def test_02(self):
-        """The test category name must be unique"""
+        """Test category name must be unique."""
 
         Category.objects.create(name="My Category")
 
-        with self.assertRaises(Exception):
-            Category.objects.create(name="My Category")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Category.objects.create(name="My Category")
 
     def test_03(self):
         """The test category (str) returns the name"""
@@ -110,3 +177,31 @@ class CategoryModelTest(TestCase):
         category = Category.objects.create(name="Books")
 
         self.assertEqual(str(category), "Books")
+
+    def test_04(self):
+        """Test category cannot be deleted while products reference it."""
+        user = User.objects.create_user(
+            email="protect@email.com",
+            first_name="protect",
+            last_name="test",
+            password="password132",
+        )
+        store = Store.objects.create(
+            owner=user,
+            name="Protect Store",
+        )
+        category = Category.objects.create(name="Protected Category")
+
+        Product.objects.create(
+            store=store,
+            category=category,
+            name="Protected Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                category.delete()
+
+        self.assertTrue(Category.objects.filter(pk=category.pk).exists())

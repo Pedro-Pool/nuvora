@@ -1,7 +1,6 @@
 from decimal import Decimal
 from unittest.mock import patch
 
-from django.db.models import Model
 from rest_framework import status
 from rest_framework.test import APITestCase
 from django.db import DatabaseError
@@ -442,3 +441,26 @@ class OrderCreateViewTests(APITestCase):
         self.assertEqual(self.product.stock, 10)
         self.assertEqual(second_product.stock, 5)
         self.assertEqual(order.status, Order.Status.CANCELED)
+
+    def test_20(self):
+        """Cannot create an order when the product's store is inactive."""
+
+        self.store.is_active = False
+        self.store.save(update_fields=["is_active"])
+
+        CartItem.objects.create(
+            cart=self.cart,
+            product=self.product,
+            quantity=1,
+        )
+
+        response = self.client.post(self.url, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(Order.objects.count(), 0)
+        self.assertEqual(OrderItem.objects.count(), 0)
+
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 10)
+
+        self.assertEqual(CartItem.objects.filter(cart=self.cart).count(), 1)

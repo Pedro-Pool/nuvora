@@ -16,3 +16,9 @@ class ProductSerializer(serializers.ModelSerializer):
             'created_at',
         )
         read_only_fields = ('id', 'store', 'is_active', 'created_at')
+
+    def validate_price(self, value):
+        if value <= 0:
+            raise serializers.ValidationError('Product price must be greater than zero')
+
+        return value

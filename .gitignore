@@ -377,3 +377,22 @@ poetry.toml
 pyrightconfig.json
 
 # End of https://www.toptal.com/developers/gitignore/api/django,python,pycharm
+
+# Environment variables
+.env.*
+!.env.example
+
+# Django production files
+staticfiles/
+
+# Docker
+.docker/
+
+# AWS credentials
+.aws/
+**/credentials
+**/config
+
+# Private keys and certificates
+*.pem
+*.key

@@ -11,7 +11,11 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 import os
 from pathlib import Path
+
 from decouple import config
+from django.conf.global_settings import SECURE_SSL_REDIRECT, SECURE_CONTENT_TYPE_NOSNIFF, SECURE_REFERRER_POLICY, \
+    SECURE_PROXY_SSL_HEADER, CSRF_TRUSTED_ORIGINS, SESSION_COOKIE_HTTPONLY, SESSION_COOKIE_SAMESITE, EMAIL_BACKEND, \
+    EMAIL_HOST, EMAIL_PORT, EMAIL_TIMEOUT, PASSWORD_RESET_TIMEOUT
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -25,27 +29,42 @@ ASAAS_BASE_URL = config(
 
 ASAAS_CHECKOUT_HOST = config("ASAAS_CHECKOUT_HOST", default="sandbox.asaas.com")
 
-ASAAS_SUCCESS_URL = config("ASAAS_SUCCESS_URL")
-ASAAS_CANCEL_URL = config("ASAAS_CANCEL_URL")
-ASAAS_EXPIRED_URL = config("ASAAS_EXPIRED_URL")
-ASAAS_WEBHOOK_TOKEN = config("ASAAS_WEBHOOK_TOKEN")
+ASAAS_SUCCESS_URL = config("ASAAS_SUCCESS_URL", default="")
+ASAAS_CANCEL_URL = config("ASAAS_CANCEL_URL", default="")
+ASAAS_EXPIRED_URL = config("ASAAS_EXPIRED_URL", default="")
+ASAAS_WEBHOOK_TOKEN = config("ASAAS_WEBHOOK_TOKEN", default="")
 
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = config("SECRET_KEY", default="")
+SECRET_KEY = config("SECRET_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = config('DEBUG', default=False, cast=bool)
 
-ALLOWED_HOSTS = [
-    "localhost",
-    "127.0.0.1",
-    "almanac-gills-catching.ngrok-free.dev",
-]
+ENVIRONMENT = config('ENVIRONMENT', default='development')
 
+from django.core.exceptions import ImproperlyConfigured
+
+if ENVIRONMENT not in ('development', 'production'):
+    raise ImproperlyConfigured("ENVIRONMENT must be 'development' or 'production'.")
+
+if ENVIRONMENT == 'production' and DEBUG:
+    raise ImproperlyConfigured("DEBUG must be False in production")
+
+ALLOWED_HOSTS = config(
+    "ALLOWED_HOSTS",
+    default="127.0.0.1",
+    cast=lambda value: [host.strip() for host in value.split(",") if host.strip()]
+)
+
+CSRF_TRUSTED_ORIGINS = config(
+    'CSRF_TRUSTED_ORIGINS',
+    default="",
+    cast=lambda value: [origin.strip() for origin in value.split(",") if origin.strip()]
+)
 
 # Application definition
 
@@ -69,6 +88,8 @@ INSTALLED_APPS = [
 ]
 
 AUTH_USER_MODEL = "users.User"
+
+PASSWORD_RESET_TIMEOUT = 3600
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
@@ -111,6 +132,15 @@ DATABASES = {
         "PASSWORD": config("DB_PASSWORD"),
         "HOST": config("DB_HOST"),
         "PORT": config("DB_PORT"),
+        "CONN_MAX_AGE": config(
+            "DB_CONN_MAX_AGE",
+            default=0,
+            cast=int
+        ),
+        'OPTIONS': {
+            "connect_timeout":10,
+            "sslmode": config("DB_SSLMODE", default='prefer'),
+        },
     }
 }
 
@@ -150,16 +180,24 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
 STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / "staticfiles"
 
 
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+
+EMAIL_HOST = config('EMAIL_HOST')
+EMAIL_PORT = config('EMAIL_PORT', default=587, cast=int)
+EMAIL_HOST_USER = config('EMAIL_HOST_USER')
+EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD')
+
+EMAIL_USE_TLS = config('EMAIL_USE_TLS', default=True, cast=bool)
+EMAIL_USE_SSL = False
+
+DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL')
+EMAIL_TIMEOUT = 20
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
@@ -172,6 +210,8 @@ REST_FRAMEWORK = {
 
     'DEFAULT_THROTTLE_RATES': {
         'login': '5/minute',
+        'password_reset':'3/hour',
+        'password_reset_confirm':'5/hour'
     },
 }
 
@@ -210,3 +250,26 @@ CACHES = {
         'KEY_PREFIX': 'nuvora',
     }
 }
+
+if ENVIRONMENT == 'production':
+    SECURE_SSL_REDIRECT = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+
+    SECURE_HSTS_SECONDS = 0
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = False
+    SECURE_HSTS_PRELOAD = False
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = 'Lax'
+
+    CSRF_COOKIE_SAMESITE = 'Lax'
+
+else:
+    SECURE_SSL_REDIRECT = False
+    SESSION_COOKIE_SECURE = False
+    CSRF_COOKIE_SECURE = False

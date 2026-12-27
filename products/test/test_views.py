@@ -7,7 +7,7 @@ from decimal import Decimal
 from users.models import User
 from stores.models import Store
 from products.models import Product, Category
-
+from orders.models import Order, OrderItem
 
 class ProductViewTest(TestCase):
     def setUp(self):
@@ -62,7 +62,7 @@ class ProductViewTest(TestCase):
         """Test user without authenticated store cannot create product"""
 
         user_without_store = User.objects.create_user(
-            email='salesman@gmail.com',
+            email='salesman_without_store@gmail.com',
             first_name='Salesman',
             last_name='silva',
             password='password123',
@@ -366,7 +366,7 @@ class ProductViewTest(TestCase):
         self.assertEqual(response.data["results"][0]["name"], "Shirt Blue")
 
     def test_18(self):
-        """test order products by price descending"""
+        """test order products by price ascending"""
 
         Product.objects.create(
             store=self.store,
@@ -478,6 +478,580 @@ class ProductViewTest(TestCase):
         response = self.client.get(self.list_url, {"min_price":"invalid"})
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_24(self):
+        """Test user cannot create product in inactive store."""
+
+        self.store.is_active = False
+        self.store.save(update_fields=["is_active"])
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.post(
+            self.list_url,
+            {
+                "name": "Shirt",
+                "description": "Cotton Shirt",
+                "price": Decimal("59.90"),
+                "stock": 10,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(
+            Product.objects.filter(store=self.store, name="Shirt").exists()
+        )
+
+    def test_25(self):
+        """Test product cannot be created with zero price."""
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.post(
+            self.list_url,
+            {
+                "name": "Free Shirt",
+                "price": "0.00",
+                "stock": 10,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("price", response.data)
+        self.assertFalse(Product.objects.filter(name="Free Shirt").exists())
+
+    def test_26(self):
+        """Test product cannot be created with negative price."""
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.post(
+            self.list_url,
+            {
+                "name": "Negative Price Shirt",
+                "price": "-10.00",
+                "stock": 10,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("price", response.data)
+        self.assertFalse(
+            Product.objects.filter(name="Negative Price Shirt").exists()
+        )
+
+    def test_27(self):
+        """Test products from inactive stores do not appear in list."""
+        self.store.is_active = False
+        self.store.save(update_fields=["is_active"])
+
+        Product.objects.create(
+            store=self.store,
+            name="Inactive Store Product",
+            price=Decimal("59.90"),
+            stock=10,
+            is_active=True,
+        )
+
+        response = self.client.get(self.list_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(response.data["results"], [])
+
+    def test_28(self):
+        """Test products from inactive stores cannot be retrieved."""
+        self.store.is_active = False
+        self.store.save(update_fields=["is_active"])
+
+        product = Product.objects.create(
+            store=self.store,
+            name="Inactive Store Product",
+            price=Decimal("59.90"),
+            stock=10,
+            is_active=True,
+        )
+
+        response = self.client.get(
+            f"/api/products/{product.id}/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND
+        )
+
+    def test_29(self):
+        """Test negative minimum price is rejected."""
+        response = self.client.get(
+            self.list_url,
+            {"min_price": "-10"}
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST
+        )
+
+    def test_30(self):
+        """Test negative maximum price is rejected."""
+        response = self.client.get(
+            self.list_url,
+            {"max_price": "-10"}
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST
+        )
+
+    def test_31(self):
+        """Test NaN minimum price is rejected."""
+        response = self.client.get(
+            self.list_url,
+            {"min_price": "NaN"}
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST
+        )
+
+    def test_32(self):
+        """Test infinite maximum price is rejected."""
+        response = self.client.get(
+            self.list_url,
+            {"max_price": "Infinity"}
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST
+        )
+
+    def test_33(self):
+        """Test minimum price cannot be greater than maximum price."""
+        response = self.client.get(
+            self.list_url,
+            {
+                "min_price": "100",
+                "max_price": "50"
+            }
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST
+        )
+
+    def test_34(self):
+        """Test store owner can update their own product."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Original Product",
+            description="Original description",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.patch(
+            f"/api/products/{product.id}/",
+            {
+                "name": "Updated Product",
+                "price": "75.00",
+                "stock": 20,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        product.refresh_from_db()
+
+        self.assertEqual(product.name, "Updated Product")
+        self.assertEqual(product.price, Decimal("75.00"))
+        self.assertEqual(product.stock, 20)
+
+    def test_35(self):
+        """Test store owner cannot update another store's product."""
+        another_user = User.objects.create_user(
+            email="another@gmail.com",
+            first_name="Another",
+            last_name="Owner",
+            password="password123",
+        )
+
+        another_store = Store.objects.create(
+            owner=another_user,
+            name="Another Store",
+            description="Another Store Test",
+        )
+
+        product = Product.objects.create(
+            store=another_store,
+            name="Another Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.patch(
+            f"/api/products/{product.id}/",
+            {"name": "Hacked Product"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND
+        )
+
+        product.refresh_from_db()
+        self.assertEqual(product.name, "Another Product")
+
+    def test_36(self):
+        """Test unauthenticated user cannot update a product."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Original Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        response = self.client.patch(
+            f"/api/products/{product.id}/",
+            {"name": "Updated Product"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED
+        )
+
+    def test_37(self):
+        """Test inactive store owner cannot update products."""
+        self.store.is_active = False
+        self.store.save(update_fields=["is_active"])
+
+        product = Product.objects.create(
+            store=self.store,
+            name="Original Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.patch(
+            f"/api/products/{product.id}/",
+            {"name": "Updated Product"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND
+        )
+
+        product.refresh_from_db()
+        self.assertEqual(product.name, "Original Product")
+
+    def test_38(self):
+        """Test inactive product cannot be updated."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Inactive Product",
+            price=Decimal("50.00"),
+            stock=10,
+            is_active=False,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.patch(
+            f"/api/products/{product.id}/",
+            {"name": "Updated Product"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND
+        )
+
+    def test_39(self):
+        """Test product store cannot be changed through update."""
+        another_user = User.objects.create_user(
+            email="another@gmail.com",
+            first_name="Another",
+            last_name="Owner",
+            password="password123",
+        )
+
+        another_store = Store.objects.create(
+            owner=another_user,
+            name="Another Store",
+            description="Another Store Test",
+        )
+
+        product = Product.objects.create(
+            store=self.store,
+            name="Original Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.patch(
+            f"/api/products/{product.id}/",
+            {"store": another_store.id},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        product.refresh_from_db()
+        self.assertEqual(product.store, self.store)
+
+    def test_40(self):
+        """Test product active status cannot be changed through update."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Inactive Product",
+            price=Decimal("50.00"),
+            stock=10,
+            is_active=False,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.patch(
+            f"/api/products/{product.id}/",
+            {"is_active": True},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND
+        )
+
+        product.refresh_from_db()
+        self.assertFalse(product.is_active)
+
+    def test_41(self):
+        """Test store owner can fully update their own product."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Original Product",
+            description="Original description",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.put(
+            f"/api/products/{product.id}/",
+            {
+                "name": "Updated Product",
+                "description": "Updated description",
+                "price": "80.00",
+                "stock": 25,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        product.refresh_from_db()
+
+        self.assertEqual(product.name, "Updated Product")
+        self.assertEqual(product.description, "Updated description")
+        self.assertEqual(product.price, Decimal("80.00"))
+        self.assertEqual(product.stock, 25)
+
+    def test_42(self):
+        """Test store owner can logically delete their own product."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Product to delete",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.delete(
+            f"/api/products/{product.id}/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_204_NO_CONTENT
+        )
+
+        product.refresh_from_db()
+
+        self.assertFalse(product.is_active)
+
+    def test_43(self):
+        """Test store owner cannot delete another store's product."""
+        another_user = User.objects.create_user(
+            email="another@gmail.com",
+            first_name="Another",
+            last_name="Owner",
+            password="password123",
+        )
+
+        another_store = Store.objects.create(
+            owner=another_user,
+            name="Another Store",
+            description="Another Store Test",
+        )
+
+        product = Product.objects.create(
+            store=another_store,
+            name="Another Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.delete(
+            f"/api/products/{product.id}/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND
+        )
+
+        product.refresh_from_db()
+        self.assertTrue(product.is_active)
+
+    def test_44(self):
+        """Test unauthenticated user cannot delete a product."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        response = self.client.delete(
+            f"/api/products/{product.id}/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED
+        )
+
+        product.refresh_from_db()
+        self.assertTrue(product.is_active)
+
+    def test_45(self):
+        """Test inactive store owner cannot delete products."""
+        self.store.is_active = False
+        self.store.save(update_fields=["is_active"])
+
+        product = Product.objects.create(
+            store=self.store,
+            name="Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.delete(
+            f"/api/products/{product.id}/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND
+        )
+
+        product.refresh_from_db()
+        self.assertTrue(product.is_active)
+
+    def test_46(self):
+        """Test inactive product cannot be deleted again."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Inactive Product",
+            price=Decimal("50.00"),
+            stock=10,
+            is_active=False,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.delete(
+            f"/api/products/{product.id}/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND
+        )
+
+        product.refresh_from_db()
+        self.assertFalse(product.is_active)
+
+    def test_47(self):
+        """Test logical deletion preserves order history."""
+        product = Product.objects.create(
+            store=self.store,
+            name="Purchased Product",
+            price=Decimal("50.00"),
+            stock=10,
+        )
+
+        order = Order.objects.create(
+            user=self.user,
+            total_amount=Decimal("100.00"),
+        )
+
+        order_item = OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            unit_price=Decimal("50.00"),
+            quantity=2,
+        )
+
+        self.client.force_authenticate(user=self.user)
+
+        response = self.client.delete(
+            f"/api/products/{product.id}/"
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_204_NO_CONTENT
+        )
+
+        product.refresh_from_db()
+        order_item.refresh_from_db()
+        order.refresh_from_db()
+
+        self.assertFalse(product.is_active)
+        self.assertEqual(order_item.product_id, product.id)
+        self.assertEqual(order_item.product_name, "Purchased Product")
+        self.assertEqual(order_item.quantity, 2)
+        self.assertEqual(order.total_amount, Decimal("100.00"))
 
 class CategoryViewTest(APITestCase):
     def setUp(self):

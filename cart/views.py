@@ -42,7 +42,7 @@ class CartItemAddView(APIView):
             cart = Cart.objects.select_for_update().get(pk=cart.pk)
 
             try:
-                product = Product.objects.select_for_update().get(pk=product_id, is_active=True)
+                product = Product.objects.select_for_update().get(pk=product_id, is_active=True, store__is_active=True)
             except Product.DoesNotExist:
                 return Response({'error': 'Product not found or inactive'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -91,9 +91,13 @@ class CartItemDetailView(APIView):
             )
             item = get_object_or_404(CartItem.objects.select_for_update(), pk=item_id, cart=cart)
 
-            product = Product.objects.select_for_update().get(pk=item.product_id)
-
-            if not product.is_active:
+            try:
+                product = Product.objects.select_for_update().get(
+                    pk=item.product_id,
+                    is_active=True,
+                    store__is_active=True
+                )
+            except Product.DoesNotExist:
                 return Response({'error': 'Product is not available'}, status=status.HTTP_400_BAD_REQUEST)
 
             if quantity > product.stock:

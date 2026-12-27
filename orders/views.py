@@ -40,15 +40,17 @@ class OrderCreateView(APIView):
 
             for item in cart_item:
                 try:
-                    product = (Product.objects.select_for_update().get(pk=item.product_id))
+                    product = Product.objects.select_for_update().get(
+                        pk=item.product_id,
+                        is_active=True,
+                        store__is_active=True
+                    )
                 except Product.DoesNotExist:
                     return Response(
-                    {"detail":"One of the items in your cart no longer exists"}, status=status.HTTP_400_BAD_REQUEST
+                    {"detail":"One of the items in your cart is no longer available"},
+                        status=status.HTTP_400_BAD_REQUEST
                     )
-                if not product.is_active:
-                    return Response(
-                        {"detail": f"The product {product.name} is not available."}, status=status.HTTP_400_BAD_REQUEST
-                    )
+
                 if item.quantity > product.stock:
                     return Response(
                         {
@@ -132,9 +134,13 @@ class OrderCanceledView(APIView):
             for item in items:
                 if item.product_id not in products:
                     try:
-                        product = (Product.objects.select_for_update().get(pk=item.product_id))
+                        product = Product.objects.select_for_update().get(
+                            pk=item.product_id,
+                            is_active=True,
+                            store__is_active=True
+                        )
                     except Product.DoesNotExist:
-                        return Response({"detail":"A product from this order no longer exists"},
+                        return Response({"detail":"One of the items in your cart is no longer available"},
                                         status=status.HTTP_400_BAD_REQUEST)
 
                     products[product.pk] = product

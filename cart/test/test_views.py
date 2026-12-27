@@ -132,3 +132,70 @@ class CartItemViewsTest(APITestCase):
 
         self.cart.refresh_from_db()
         self.assertGreater(self.cart.updated_at, original_updated_at)
+
+    def test_08(self):
+        """Test patch rejects products from inactive stores."""
+
+        self.store.is_active = False
+        self.store.save(update_fields=["is_active"])
+
+        response = self.client.patch(
+            f'/api/cart/items/{self.item.id}/',
+            {"quantity": 4},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.quantity, 2)
+
+    def test_09(self):
+        """Test adding a product from an inactive store is rejected."""
+
+        self.store.is_active = False
+        self.store.save(update_fields=["is_active"])
+
+        response = self.client.post(
+            '/api/cart/items/',
+            {
+                "product_id": self.product.id,
+                "quantity": 1,
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.assertFalse(
+            CartItem.objects.filter(
+                cart=self.cart,
+                product=self.product,
+                quantity=1,
+            ).exists()
+        )
+
+    def test_10(self):
+        """Test adding an inactive product is rejected."""
+
+        self.product.is_active = False
+        self.product.save(update_fields=["is_active"])
+
+        response = self.client.post(
+            '/api/cart/items/',
+            {
+                "product_id": self.product.id,
+                "quantity": 1,
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.quantity, 2)
+
+        self.assertEqual(
+            CartItem.objects.filter(cart=self.cart).count(),
+            1
+        )
