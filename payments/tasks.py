@@ -7,9 +7,28 @@ from celery import shared_task
 from django.db import transaction
 from payments.service import create_asaas_checkout, AsaasError, AsaasUnknownResultError
 
-from payments.models import Payment, PaymentOutbox
+from payments.models import Payment, PaymentOutbox, PaymentReconciliation
 
 logger = logging.getLogger(__name__)
+
+def ensure_unknown_checkout_reconciliation(payment):
+    reconciliation_exists = PaymentReconciliation.objects.filter(
+        payment=payment,
+        reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+        status=PaymentReconciliation.Status.PENDING
+    ).exists()
+
+    if not reconciliation_exists:
+        PaymentReconciliation.objects.create(
+            payment=payment,
+            reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+            status=PaymentReconciliation.Status.PENDING,
+            description=(
+                "Asaas checkout creation result is unknown. "
+                "Verify in Asaas whether a checkout was created "
+                "before resolving this reconciliation."
+            )
+        )
 
 @shared_task(name='payments.create_asaas_checkout')
 def create_asaas_checkout_task(payment_id):
@@ -41,9 +60,13 @@ def create_asaas_checkout_task(payment_id):
                     ]
                 )
 
+                ensure_unknown_checkout_reconciliation(payment)
+
                 return 'Checkout lease expired and requires reconciliation'
 
+
             if payment.checkout_status == Payment.CheckoutStatus.UNKNOWN:
+                ensure_unknown_checkout_reconciliation(payment)
                 return 'Checkout result is unknown and requires reconciliation'
 
             attempt_id = uuid.uuid4()
@@ -75,6 +98,7 @@ def create_asaas_checkout_task(payment_id):
                 Payment.CheckoutStatus.PROCESSING,
                 Payment.CheckoutStatus.UNKNOWN
             ]
+                or payment.status != Payment.Status.PENDING
             ):
                 logger.warning('Checkout attempt %s no longer owns payment %s', attempt_id, payment_id)
                 return 'Checkout attempt is no longer valid'
@@ -94,6 +118,19 @@ def create_asaas_checkout_task(payment_id):
                     'checkout_locked_until',
                     'updated_at'
                 ]
+            )
+
+            PaymentReconciliation.objects.filter(
+                payment=payment,
+                reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+                status=PaymentReconciliation.Status.PENDING
+            ).update(
+                status=PaymentReconciliation.Status.RESOLVED,
+                resolution_notes=(
+                    "Automatically resolved: Asaas checkout creation "
+                    "was subsequently confirmed by the original task."
+                ),
+                resolved_at=timezone.now()
             )
 
         logger.info('Asaas checkout created for payment %s', payment_id)
@@ -130,6 +167,8 @@ def create_asaas_checkout_task(payment_id):
                         'updated_at'
                     ]
                 )
+
+                ensure_unknown_checkout_reconciliation(payment)
 
         return 'Checkout creation result is unknown'
 
@@ -184,6 +223,8 @@ def create_asaas_checkout_task(payment_id):
                         'updated_at'
                     ]
                 )
+
+                ensure_unknown_checkout_reconciliation(payment)
 
         raise
 

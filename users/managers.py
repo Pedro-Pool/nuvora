@@ -5,7 +5,7 @@ class UserManager(BaseUserManager):
         if not email:
             raise ValueError('Users must have an email address')
 
-        email = self.normalize_email(email.strip())
+        email = self.normalize_email(email.strip()).lower()
 
         if not password:
             raise ValueError('Users must have a password')

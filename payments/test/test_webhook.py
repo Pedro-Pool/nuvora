@@ -12,7 +12,7 @@ from unittest.mock import patch
 from django.utils import timezone
 
 from orders.models import Order, OrderItem
-from payments.models import Payment, AsaasWebhookEvent
+from payments.models import Payment, AsaasWebhookEvent, PaymentReconciliation
 from products.models import Product
 from users.models import User
 
@@ -196,10 +196,13 @@ class AsaasWebhookTest(TestCase):
         self.assertFalse(AsaasWebhookEvent.objects.filter(event_id="evt_test123").exists())
 
     def test_04(self):
-        """Webhook does not approve payment for a canceled order"""
+        """Late payment for a canceled order creates a reconciliation."""
 
         self.order.status = Order.Status.CANCELED
         self.order.save(update_fields=["status"])
+
+        self.payment.status = Payment.Status.CANCELED
+        self.payment.save(update_fields=["status"])
 
         response = self.client.post(
             self.url,
@@ -208,13 +211,37 @@ class AsaasWebhookTest(TestCase):
             **self.headers
         )
 
-        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
 
         self.payment.refresh_from_db()
         self.order.refresh_from_db()
 
-        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+        self.assertEqual(self.payment.status, Payment.Status.CANCELED)
         self.assertEqual(self.order.status, Order.Status.CANCELED)
+        self.assertEqual(
+            self.payment.provider_payment_id,
+            "pay_test123",
+        )
+
+        reconciliation = PaymentReconciliation.objects.get(
+            payment=self.payment,
+            reason=PaymentReconciliation.Reason.LATE_PAYMENT,
+        )
+
+        self.assertIn("pay_test123", reconciliation.description)
+        self.assertIn("canceled", reconciliation.description.lower())
+        self.assertTrue(reconciliation.created_at)
+        self.assertEqual(reconciliation.resolution_notes, "")
+        self.assertIsNone(reconciliation.resolved_at)
+
+        self.assertEqual(
+            reconciliation.status,
+            PaymentReconciliation.Status.PENDING,
+        )
+
+        event = AsaasWebhookEvent.objects.get(event_id="evt_test123")
+        self.assertTrue(event.processed)
+        self.assertIsNotNone(event.processed_at)
 
     @override_settings(ASAAS_CHECKOUT_HOST="sandbox.asaas.com")
     def test_05(self):
@@ -521,7 +548,7 @@ class AsaasWebhookTest(TestCase):
         self.assertEqual(AsaasWebhookEvent.objects.count(), 0)
 
     def test_16(self):
-        """Webhook does not approve a failed payment"""
+        """Webhook creates reconciliation for a failed payment."""
 
         self.payment.status = Payment.Status.FAILED
         self.payment.save(update_fields=["status"])
@@ -535,13 +562,24 @@ class AsaasWebhookTest(TestCase):
 
         self.payment.refresh_from_db()
 
-        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
-        self.assertEqual(
-            response.data["detail"],
-            "Payment is not eligible for approval"
-        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(self.payment.status, Payment.Status.FAILED)
-        self.assertFalse(AsaasWebhookEvent.objects.get().processed)
+        self.assertEqual(
+            self.payment.provider_payment_id,
+            "pay_test123",
+        )
+
+        reconciliation = PaymentReconciliation.objects.get(
+            payment=self.payment,
+            reason=PaymentReconciliation.Reason.LATE_PAYMENT,
+            status=PaymentReconciliation.Status.PENDING,
+        )
+
+        self.assertIn("pay_test123", reconciliation.description)
+
+        event = AsaasWebhookEvent.objects.get()
+        self.assertTrue(event.processed)
+        self.assertIsNotNone(event.processed_at)
 
     def test_17(self):
         """Webhook rejects empty event ID"""
@@ -1397,6 +1435,180 @@ class AsaasWebhookTest(TestCase):
         self.assertEqual(event.payment_id, self.payment.pk)
         self.assertFalse(event.processed)
 
+    def test_43(self):
+        """Duplicate late payment webhook does not duplicate reconciliation."""
+
+        self.order.status = Order.Status.CANCELED
+        self.order.save(update_fields=["status"])
+
+        self.payment.status = Payment.Status.CANCELED
+        self.payment.save(update_fields=["status"])
+
+        first_response = self.client.post(
+            self.url,
+            data=json.dumps(self.payload),
+            content_type="application/json",
+            **self.headers
+        )
+
+        second_response = self.client.post(
+            self.url,
+            data=json.dumps(self.payload),
+            content_type="application/json",
+            **self.headers
+        )
+
+        self.assertEqual(first_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(second_response.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(
+            PaymentReconciliation.objects.filter(
+                payment=self.payment,
+                reason=PaymentReconciliation.Reason.LATE_PAYMENT,
+                status=PaymentReconciliation.Status.PENDING,
+            ).count(),
+            1,
+        )
+
+        event = AsaasWebhookEvent.objects.get(event_id="evt_test123")
+        self.assertTrue(event.processed)
+
+    def test_44(self):
+        """Approved payment for a canceled order creates reconciliation."""
+
+        self.order.status = Order.Status.CANCELED
+        self.order.save(update_fields=["status"])
+
+        self.payment.status = Payment.Status.APPROVED
+        self.payment.save(update_fields=["status"])
+
+        response = self.client.post(
+            self.url,
+            data=json.dumps(self.payload),
+            content_type="application/json",
+            **self.headers
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.payment.refresh_from_db()
+        self.order.refresh_from_db()
+
+        self.assertEqual(self.payment.status, Payment.Status.APPROVED)
+        self.assertEqual(self.order.status, Order.Status.CANCELED)
+
+        self.assertTrue(
+            PaymentReconciliation.objects.filter(
+                payment=self.payment,
+                reason=PaymentReconciliation.Reason.LATE_PAYMENT,
+                status=PaymentReconciliation.Status.PENDING,
+            ).exists()
+        )
+
+        event = AsaasWebhookEvent.objects.get(event_id="evt_test123")
+        self.assertTrue(event.processed)
+
+    def test_45(self):
+        """Confirmed Asaas payment with failed local status creates reconciliation."""
+
+        self.payment.status = Payment.Status.FAILED
+        self.payment.save(update_fields=["status"])
+
+        response = self.client.post(
+            self.url,
+            data=json.dumps(self.payload),
+            content_type="application/json",
+            **self.headers
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.payment.refresh_from_db()
+        self.order.refresh_from_db()
+
+        self.assertEqual(self.payment.status, Payment.Status.FAILED)
+        self.assertEqual(self.order.status, Order.Status.PENDING)
+        self.assertEqual(
+            self.payment.provider_payment_id,
+            "pay_test123",
+        )
+
+        reconciliation = PaymentReconciliation.objects.get(
+            payment=self.payment,
+            reason=PaymentReconciliation.Reason.LATE_PAYMENT,
+        )
+
+        self.assertEqual(
+            reconciliation.status,
+            PaymentReconciliation.Status.PENDING,
+        )
+
+        event = AsaasWebhookEvent.objects.get(event_id="evt_test123")
+        self.assertTrue(event.processed)
+
+    def test_46(self):
+        """Confirmed Asaas payment with refunded local status creates reconciliation."""
+
+        self.payment.status = Payment.Status.REFUNDED
+        self.payment.save(update_fields=["status"])
+
+        response = self.client.post(
+            self.url,
+            data=json.dumps(self.payload),
+            content_type="application/json",
+            **self.headers
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.payment.refresh_from_db()
+        self.order.refresh_from_db()
+
+        self.assertEqual(self.payment.status, Payment.Status.REFUNDED)
+        self.assertEqual(self.order.status, Order.Status.PENDING)
+        self.assertEqual(
+            self.payment.provider_payment_id,
+            "pay_test123",
+        )
+
+        reconciliation = PaymentReconciliation.objects.get(
+            payment=self.payment,
+            reason=PaymentReconciliation.Reason.LATE_PAYMENT,
+        )
+
+        self.assertEqual(
+            reconciliation.status,
+            PaymentReconciliation.Status.PENDING,
+        )
+
+        event = AsaasWebhookEvent.objects.get(event_id="evt_test123")
+        self.assertTrue(event.processed)
+
+    def test_47(self):
+        """Webhook rejects request without authentication token"""
+
+        response = self.client.post(
+            self.url,
+            data=json.dumps(self.payload),
+            content_type="application/json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        self.assertEqual(
+            response.data["detail"],
+            "Invalid webhook token",
+        )
+
+        self.assertFalse(
+            AsaasWebhookEvent.objects.filter(
+                event_id="evt_test123"
+            ).exists()
+        )
+
 @override_settings(ASAAS_WEBHOOK_TOKEN="test_webhook_token")
 class AsaasWebhookConcurrencyTest(TransactionTestCase):
     def setUp(self):
@@ -1630,17 +1842,36 @@ class AsaasWebhookConcurrencyTest(TransactionTestCase):
         self.payment.refresh_from_db()
         self.product.refresh_from_db()
 
-        if results["webhook"] == status.HTTP_200_OK:
-            self.assertEqual(results["cancel"], status.HTTP_409_CONFLICT)
+        if results["cancel"] == status.HTTP_409_CONFLICT:
+            self.assertEqual(results["webhook"], status.HTTP_200_OK)
 
             self.assertEqual(self.order.status, Order.Status.CONFIRMED)
             self.assertEqual(self.payment.status, Payment.Status.APPROVED)
             self.assertEqual(self.product.stock, 8)
 
+            self.assertFalse(
+                PaymentReconciliation.objects.filter(
+                    payment=self.payment
+                ).exists()
+            )
+
         else:
-            self.assertEqual(results["webhook"], status.HTTP_409_CONFLICT)
             self.assertEqual(results["cancel"], status.HTTP_200_OK)
+            self.assertEqual(results["webhook"], status.HTTP_200_OK)
 
             self.assertEqual(self.order.status, Order.Status.CANCELED)
             self.assertEqual(self.payment.status, Payment.Status.CANCELED)
             self.assertEqual(self.product.stock, 10)
+
+            reconciliation = PaymentReconciliation.objects.get(
+                payment=self.payment,
+                reason=PaymentReconciliation.Reason.LATE_PAYMENT,
+                status=PaymentReconciliation.Status.PENDING,
+            )
+
+            self.assertIn("pay_concurrency123", reconciliation.description)
+
+            event = AsaasWebhookEvent.objects.get(
+                event_id="evt_cancel_race123"
+            )
+            self.assertTrue(event.processed)

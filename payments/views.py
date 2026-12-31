@@ -9,24 +9,33 @@ from django.conf import settings
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from drf_spectacular.utils import extend_schema
 from decimal import Decimal, InvalidOperation
 from collections import Counter
 from urllib.parse import urlparse
 
 from orders.models import Order
-from .models import Payment, AsaasWebhookEvent, PaymentOutbox
+from .models import Payment, AsaasWebhookEvent, PaymentOutbox, PaymentReconciliation
 from .serializers import PaymentSerializer
 from .service import get_asaas_payment_by_checkout_session, AsaasError
 
 logger = logging.getLogger(__name__)
 
+class _PaymentCreateRequestSerializer(serializers.Serializer):
+    order = serializers.IntegerField(min_value=1)
+
+
 class PaymentListCreateView(APIView):
     permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'payment_create'
 
+    @extend_schema(responses={200: PaymentSerializer(many=True)})
     def get(self, request):
         payments = (Payment.objects
         .filter(order__user=request.user)
@@ -37,31 +46,122 @@ class PaymentListCreateView(APIView):
         serializer = PaymentSerializer(payments, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+    @extend_schema(
+        request=_PaymentCreateRequestSerializer,
+        responses={
+            202: PaymentSerializer,
+            400: serializers.Serializer,
+            404: serializers.Serializer,
+            409: serializers.Serializer,
+        },
+    )
     def post(self, request):
         order_id = request.data.get('order')
 
         if not order_id:
-            return Response({"detail": "The order field is required"}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {"detail": "The order field is required"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         try:
             order_id = int(order_id)
         except (ValueError, TypeError):
-            return Response({"detail": "Invalid ID"}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {"detail": "Invalid ID"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         with transaction.atomic():
             try:
-                order = Order.objects.select_for_update().get(pk=order_id, user=request.user)
+                order = Order.objects.select_for_update().get(
+                    pk=order_id,
+                    user=request.user
+                )
             except Order.DoesNotExist:
-                return Response({"detail": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
+                return Response(
+                    {"detail": "Order not found"},
+                    status=status.HTTP_404_NOT_FOUND
+                )
 
-            if order.status == Order.Status.CANCELED:
-                return Response({"detail": "Cannot pay for a cancelled order"}, status=status.HTTP_400_BAD_REQUEST)
+            if order.status not in (
+                    Order.Status.PENDING,
+                    Order.Status.CONFIRMED
+            ):
+                return Response(
+                    {"detail": "This order is not eligible for payment"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
-            if Payment.objects.filter(order=order, status=Payment.Status.APPROVED).exists():
-                return Response({"detail": "This order has already been paid"}, status=status.HTTP_400_BAD_REQUEST)
+            payments = Payment.objects.filter(order=order)
 
-            if Payment.objects.filter(order=order, status=Payment.Status.PENDING).exists():
-                return Response({"detail": "A pending payment already exists for this order"}, status=status.HTTP_409_CONFLICT)
+            if payments.filter(status=Payment.Status.APPROVED).exists():
+                return Response(
+                    {"detail": "This order has already been paid"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            payment = payments.filter(
+                status=Payment.Status.PENDING
+            ).first()
+
+            if payment:
+                if payment.checkout_status != Payment.CheckoutStatus.FAILED:
+                    return Response(
+                        {"detail": "A pending payment already exists for this order"},
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                payment = Payment.objects.select_for_update().get(pk=payment.pk)
+
+                if payment.checkout_status != Payment.CheckoutStatus.FAILED:
+                    return Response(
+                        {"detail": "Payment checkout is no longer eligible for retry"},
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                reconciliation_pending = payment.reconciliations.filter(
+                    status=PaymentReconciliation.Status.PENDING
+                ).exists()
+
+                if reconciliation_pending:
+                    return Response(
+                        {"detail": "Payment requires reconciliation before retry"},
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                try:
+                    outbox = PaymentOutbox.objects.select_for_update().get(
+                        payment=payment
+                    )
+                except PaymentOutbox.DoesNotExist:
+                    return Response(
+                        {"detail": "Payment outbox not found"},
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                if outbox.status == PaymentOutbox.Status.PROCESSING:
+                    return Response(
+                        {"detail": "Payment checkout is still being dispatched"},
+                        status=status.HTTP_409_CONFLICT
+                    )
+
+                outbox.status = PaymentOutbox.Status.PENDING
+                outbox.available_at = timezone.now()
+                outbox.reservation_id = None
+                outbox.published_at = None
+                outbox.last_error = ''
+
+                outbox.save(update_fields=[
+                    'status',
+                    'available_at',
+                    'reservation_id',
+                    'published_at',
+                    'last_error'
+                ])
+
+                serializer = PaymentSerializer(payment)
+                return Response(serializer.data, status=status.HTTP_202_ACCEPTED)
 
             payment = Payment.objects.create(
                 order=order,
@@ -72,16 +172,22 @@ class PaymentListCreateView(APIView):
             )
 
             PaymentOutbox.objects.create(
-                payment=payment, available_at=timezone.now()
+                payment=payment,
+                available_at=timezone.now()
             )
 
             serializer = PaymentSerializer(payment)
 
-            return Response(serializer.data, status=status.HTTP_202_ACCEPTED)
+            return Response(
+                serializer.data,
+                status=status.HTTP_202_ACCEPTED
+            )
 
 class PaymentDetailView(APIView):
     permission_classes = [IsAuthenticated]
+    serializer_class = PaymentSerializer
 
+    @extend_schema(responses={200: PaymentSerializer, 404: serializers.Serializer})
     def get(self, request, payment_id):
         try:
             payment = (Payment.objects.select_related("order").get(pk=payment_id, order__user=request.user))
@@ -93,16 +199,20 @@ class PaymentDetailView(APIView):
 
 class CheckoutReturnView(APIView):
     permission_classes = []
+
+    @extend_schema(exclude=True)
     def get(self, request):
         return HttpResponse("Checkout response received ""The payment status needs to be confirmed")
 
 class CheckoutCancelView(APIView):
     permission_classes = []
 
+    @extend_schema(exclude=True)
     def get(self, request):
         return HttpResponse("Checkout canceled or interrupted""The payment status has not been changed")
 
 @method_decorator(csrf_exempt, name='dispatch')
+@extend_schema(exclude=True)
 class AsaasWebhookEventView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
@@ -333,17 +443,29 @@ class AsaasWebhookEventView(APIView):
             if event.processed:
                 return Response({"detail":"Event already processed"}, status=status.HTTP_200_OK)
 
-            if payment.status not in(
-                    Payment.Status.PENDING,
-                    Payment.Status.APPROVED,
-            ):
-                return Response({"detail":"Payment is not eligible for approval"}, status=status.HTTP_409_CONFLICT)
+            if event_type == "CHECKOUT_PAID":
+                if payment.status not in(
+                        Payment.Status.PENDING,
+                        Payment.Status.APPROVED,
+                        Payment.Status.CANCELED,
+                        Payment.Status.FAILED,
+                        Payment.Status.REFUNDED
+                ):
+                    return Response({"detail":"Payment is not eligible for approval"}, status=status.HTTP_409_CONFLICT)
 
-            if order.status not in (
-                    Order.Status.PENDING,
-                    Order.Status.CONFIRMED
-            ):
-                return Response({"detail":"Order is not eligible for payment approval"}, status=status.HTTP_409_CONFLICT)
+                if order.status not in (
+                        Order.Status.PENDING,
+                        Order.Status.CONFIRMED,
+                        Order.Status.CANCELED
+                ):
+                    return Response({"detail":"Order is not eligible for payment approval"}, status=status.HTTP_409_CONFLICT)
+            else:
+                if order.status not in (
+                        Order.Status.PENDING,
+                        Order.Status.CONFIRMED,
+                        Order.Status.CANCELED
+                ):
+                    return Response({"detail":"Order is not eligible for payment approval"}, status=status.HTTP_409_CONFLICT)
 
             order_items = list(order.items.values(
                 "product_name",
@@ -463,6 +585,19 @@ class AsaasWebhookEventView(APIView):
                     "updated_at"
                 ])
 
+                PaymentReconciliation.objects.filter(
+                    payment=payment,
+                    reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+                    status=PaymentReconciliation.Status.PENDING
+                ).update(
+                    status=PaymentReconciliation.Status.RESOLVED,
+                    resolution_notes=(
+                        "Automatically resolved: Asaas CHECKOUT_CREATED webhook "
+                        "confirmed that the checkout exists."
+                    ),
+                    resolved_at=timezone.now()
+                )
+
                 event.processed = True
                 event.processed_at = timezone.now()
                 event.save(update_fields=["processed", "processed_at"])
@@ -475,16 +610,47 @@ class AsaasWebhookEventView(APIView):
             ):
                 return Response({"detail": "Asaas payment ID mismatch"}, status=status.HTTP_409_CONFLICT)
 
-            if payment.status == Payment.Status.PENDING:
-                payment.status = Payment.Status.APPROVED
+            late_payment = (
+                payment.status not in (
+                    Payment.Status.PENDING,
+                    Payment.Status.APPROVED
+               )
+            ) or order.status == Order.Status.CANCELED
 
             payment.provider_payment_id = asaas_payment_id
 
-            payment.save(update_fields=["provider_payment_id", "status", "updated_at"])
+            if late_payment:
+                payment.save(update_fields=["provider_payment_id", "updated_at"])
 
-            if order.status == Order.Status.PENDING:
-                order.status = Order.Status.CONFIRMED
-                order.save(update_fields=["status", "updated_at"])
+                reconciliation_exists = PaymentReconciliation.objects.filter(
+                    payment=payment,
+                    reason=PaymentReconciliation.Reason.LATE_PAYMENT,
+                    status=PaymentReconciliation.Status.PENDING
+                ).exists()
+
+                if not reconciliation_exists:
+                    PaymentReconciliation.objects.create(
+                        payment=payment,
+                        reason=PaymentReconciliation.Reason.LATE_PAYMENT,
+                        description=(
+                            f'Asaas confirmed payment {asaas_payment_id}, '
+                            f'but the local payment status is {payment.status} '
+                            f'and the order status is {order.status} '
+                            'Manual review is required'
+                        )
+                    )
+            else:
+
+                if payment.status == Payment.Status.PENDING:
+                    payment.status = Payment.Status.APPROVED
+
+                payment.provider_payment_id = asaas_payment_id
+
+                payment.save(update_fields=["provider_payment_id", "status", "updated_at"])
+
+                if order.status == Order.Status.PENDING:
+                    order.status = Order.Status.CONFIRMED
+                    order.save(update_fields=["status", "updated_at"])
 
             event.processed = True
             event.processed_at = timezone.now()

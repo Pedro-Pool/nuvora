@@ -15,7 +15,7 @@ from pathlib import Path
 from decouple import config
 from django.conf.global_settings import SECURE_SSL_REDIRECT, SECURE_CONTENT_TYPE_NOSNIFF, SECURE_REFERRER_POLICY, \
     SECURE_PROXY_SSL_HEADER, CSRF_TRUSTED_ORIGINS, SESSION_COOKIE_HTTPONLY, SESSION_COOKIE_SAMESITE, EMAIL_BACKEND, \
-    EMAIL_HOST, EMAIL_PORT, EMAIL_TIMEOUT, PASSWORD_RESET_TIMEOUT
+    EMAIL_HOST, EMAIL_PORT, EMAIL_TIMEOUT, PASSWORD_RESET_TIMEOUT, SECURE_CROSS_ORIGIN_OPENER_POLICY
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -44,7 +44,7 @@ SECRET_KEY = config("SECRET_KEY")
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = config('DEBUG', default=False, cast=bool)
 
-ENVIRONMENT = config('ENVIRONMENT', default='development')
+ENVIRONMENT = config('ENVIRONMENT')
 
 from django.core.exceptions import ImproperlyConfigured
 
@@ -56,9 +56,14 @@ if ENVIRONMENT == 'production' and DEBUG:
 
 ALLOWED_HOSTS = config(
     "ALLOWED_HOSTS",
-    default="127.0.0.1",
     cast=lambda value: [host.strip() for host in value.split(",") if host.strip()]
 )
+
+if ENVIRONMENT == 'production':
+    if not ALLOWED_HOSTS or '*' in ALLOWED_HOSTS:
+        raise ImproperlyConfigured(
+            "ALLOWED_HOSTS must be explicitly configured in production"
+        )
 
 CSRF_TRUSTED_ORIGINS = config(
     'CSRF_TRUSTED_ORIGINS',
@@ -77,6 +82,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'rest_framework',
     'rest_framework_simplejwt.token_blacklist',
+    'drf_spectacular',
 
     'users',
     'products',
@@ -139,7 +145,10 @@ DATABASES = {
         ),
         'OPTIONS': {
             "connect_timeout":10,
-            "sslmode": config("DB_SSLMODE", default='prefer'),
+            "sslmode": config(
+                "DB_SSLMODE",
+                default='prefer'
+            ),
         },
     }
 }
@@ -210,13 +219,37 @@ REST_FRAMEWORK = {
 
     'DEFAULT_THROTTLE_RATES': {
         'login': '5/minute',
-        'password_reset':'3/hour',
-        'password_reset_confirm':'5/hour'
+        'registration': '10/minute',
+        'password_reset': '3/hour',
+        'password_reset_confirm': '5/hour',
+        'order_create': '30/minute',
+        'payment_create': '20/minute',
     },
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
 }
 
 
 from datetime import timedelta
+
+# OpenAPI / Swagger (drf-spectacular)
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'Nuvora E-commerce API',
+    'DESCRIPTION': (
+        'REST API for the Nuvora e-commerce platform: user authentication (JWT), stores, '
+        'products and categories, cart, orders, payments (Asaas checkout with webhook '
+        'idempotency and reconciliation) and product reviews.'
+    ),
+    'VERSION': '1.0.0',
+    'SERVE_INCLUDE_SCHEMA': False,
+    'SCHEMA_PATH_PREFIX': r'/api/',
+    'COMPONENT_SPLIT_REQUEST': True,
+    'SWAGGER_UI_SETTINGS': {
+        'deepLinking': True,
+        'persistAuthorization': True,
+        'displayRequestDuration': True,
+    },
+    'CONTACT': {'name': 'Nuvora Support', 'email': 'support@example.nuvora'},
+}
 
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=15),
@@ -243,23 +276,29 @@ CELERY_BEAT_SCHEDULE = {
 CACHES = {
     'default': {
         'BACKEND': 'django.core.cache.backends.redis.RedisCache',
-        'LOCATION': os.getenv(
-            'REDIS_URL',
-            'redis://127.0.0.1:6379/1'
+        'LOCATION': config(
+            'REDIS_CACHE_URL',
+            default='redis://127.0.0.1:6379/1'
         ),
         'KEY_PREFIX': 'nuvora',
     }
 }
 
 if ENVIRONMENT == 'production':
+    if not ALLOWED_HOSTS or '*' in ALLOWED_HOSTS:
+        raise ImproperlyConfigured(
+            "ALLOWED_HOSTS must contain explicit hostnames in production"
+        )
+
     SECURE_SSL_REDIRECT = True
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
 
-    SECURE_HSTS_SECONDS = 0
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = False
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = False
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SECURE_CROSS_ORIGIN_OPENER_POLICY = 'same-origin'
 
     SECURE_CONTENT_TYPE_NOSNIFF = True
     SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"

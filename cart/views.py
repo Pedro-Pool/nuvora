@@ -1,5 +1,6 @@
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.generics import get_object_or_404
+from drf_spectacular.utils import extend_schema
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -10,9 +11,20 @@ from cart.serializers import CartSerializer
 from products.models import Product
 
 
+class _CartItemAddRequestSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+    quantity = serializers.IntegerField(default=1, min_value=1)
+
+
+class _CartItemUpdateRequestSerializer(serializers.Serializer):
+    quantity = serializers.IntegerField(min_value=1)
+
+
 class CartView(APIView):
     permission_classes = [IsAuthenticated]
+    serializer_class = CartSerializer
 
+    @extend_schema(responses={200: CartSerializer})
     def get(self, request):
         cart, _ = Cart.objects.get_or_create(user=request.user)
         serializer = CartSerializer(cart)
@@ -21,6 +33,10 @@ class CartView(APIView):
 class CartItemAddView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        request=_CartItemAddRequestSerializer,
+        responses={200: CartSerializer, 201: CartSerializer},
+    )
     def post(self, request):
         product_id = request.data.get('product_id')
         quantity = request.data.get('quantity', 1)
@@ -70,7 +86,12 @@ class CartItemAddView(APIView):
 
 class CartItemDetailView(APIView):
     permission_classes = [IsAuthenticated]
+    serializer_class = CartSerializer
 
+    @extend_schema(
+        request=_CartItemUpdateRequestSerializer,
+        responses={200: CartSerializer},
+    )
     def patch(self, request, item_id):
         quantity = request.data.get('quantity')
 
@@ -110,6 +131,7 @@ class CartItemDetailView(APIView):
 
         return Response(CartSerializer(cart).data)
 
+    @extend_schema(responses={204: serializers.Serializer})
     def delete(self, request, item_id):
         with transaction.atomic():
             cart = get_object_or_404(

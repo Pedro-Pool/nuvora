@@ -390,9 +390,13 @@ staticfiles/
 
 # AWS credentials
 .aws/
-**/credentials
-**/config
 
 # Private keys and certificates
 *.pem
 *.key
+
+# Celery Beat database files
+celerybeat-schedule*
+
+# Claude Code agent memory (personal, not project content)
+.claude/

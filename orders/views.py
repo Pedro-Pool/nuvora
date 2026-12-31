@@ -1,10 +1,12 @@
 from decimal import Decimal
 from django.db import transaction
 
-from rest_framework import status
+from rest_framework import serializers, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
+from drf_spectacular.utils import extend_schema
 
 from cart.models import Cart, CartItem
 from orders.models import Order, OrderItem
@@ -13,15 +15,31 @@ from payments.models import Payment
 from products.models import Product
 
 
+class _OrderCreateRequestSerializer(serializers.Serializer):
+    order = serializers.IntegerField(min_value=1)
+
+
 class OrderCreateView(APIView):
     permission_classes = (IsAuthenticated,)
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'order_create'
 
+    @extend_schema(responses={200: OrderSerializer(many=True)})
     def get(self, request):
         orders = (Order.objects.filter(user=request.user).prefetch_related("items").order_by("-created_at"))
 
         serializer = OrderSerializer(orders, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+    @extend_schema(
+        request=_OrderCreateRequestSerializer,
+        responses={
+            201: OrderSerializer,
+            400: serializers.Serializer,
+            404: serializers.Serializer,
+            409: serializers.Serializer,
+        },
+    )
     def post(self, request):
         with transaction.atomic():
             cart = Cart.objects.select_for_update().filter(user=request.user).first()
@@ -91,7 +109,9 @@ class OrderCreateView(APIView):
 
 class OrderDetailView(APIView):
     permission_classes = (IsAuthenticated,)
+    serializer_class = OrderSerializer
 
+    @extend_schema(responses={200: OrderSerializer, 404: serializers.Serializer})
     def get(self, request, order_id):
         try:
             order = Order.objects.prefetch_related("items").get(pk=order_id, user=request.user)
@@ -103,7 +123,16 @@ class OrderDetailView(APIView):
 
 class OrderCanceledView(APIView):
     permission_classes = (IsAuthenticated,)
+    serializer_class = OrderSerializer
 
+    @extend_schema(
+        responses={
+            200: OrderSerializer,
+            400: serializers.Serializer,
+            404: serializers.Serializer,
+            409: serializers.Serializer,
+        }
+    )
     def post(self, request, order_id):
         with transaction.atomic():
             try:
@@ -136,8 +165,6 @@ class OrderCanceledView(APIView):
                     try:
                         product = Product.objects.select_for_update().get(
                             pk=item.product_id,
-                            is_active=True,
-                            store__is_active=True
                         )
                     except Product.DoesNotExist:
                         return Response({"detail":"One of the items in your cart is no longer available"},

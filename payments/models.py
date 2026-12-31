@@ -3,7 +3,6 @@ import uuid
 from django.db import models
 from django.db.models import Q
 from orders.models import Order
-from django.utils import timezone
 
 class Payment(models.Model):
     class Status(models.TextChoices):
@@ -106,3 +105,30 @@ class PaymentOutbox(models.Model):
 
     def __str__(self):
         return f'PaymentOutbox #{self.pk} - {self.status}'
+
+class PaymentReconciliation(models.Model):
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Pending'
+        RESOLVED = 'resolved', 'Resolved'
+
+    class Reason(models.TextChoices):
+        LATE_PAYMENT = 'late_payment', 'Late Payment'
+        UNKNOWN_CHECKOUT = 'unknown_checkout', 'Unknown Checkout'
+
+    payment = models.ForeignKey(
+        Payment,
+        on_delete=models.PROTECT,
+        related_name='reconciliations',
+    )
+
+    reason = models.CharField(choices=Reason.choices, max_length=30)
+    status = models.CharField(choices=Status.choices, max_length=20, default=Status.PENDING)
+
+    description = models.TextField(blank=True)
+    resolution_notes = models.TextField(blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f'Payment reconciliation #{self.pk} - {self.status}'

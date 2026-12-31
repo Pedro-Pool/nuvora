@@ -1,0 +1,6 @@
+-r requirements.txt
+
+django-stubs==6.1.2
+django-stubs-ext==6.1.2
+djangorestframework-stubs==3.18.1
+types-PyYAML==6.0.12.20260906

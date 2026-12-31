@@ -5,17 +5,20 @@ ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        libpq5 \
-    && rm -rf /var/lib/apt/lists/*
-
 COPY requirements.txt .
 
-RUN pip install --no-cache-dir --upgrade pip \
+RUN pip install --no-cache-dir pip==26.3.1 \
     && pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+RUN groupadd --system app \
+    && useradd --system --gid app --create-home app
+
+COPY --chown=app:app . .
+
+RUN mkdir -p /var/lib/celery \
+    && chown app:app /var/lib/celery
+
+USER app
 
 EXPOSE 8000
 

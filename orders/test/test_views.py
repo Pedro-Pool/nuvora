@@ -12,7 +12,7 @@ from products.models import Product
 from users.models import User
 from stores.models import Store
 
-class OrderCreateViewTests(APITestCase):
+class OrderViewTests(APITestCase):
     def setUp(self):
         self.user = User.objects.create_user(
             first_name="Test",
@@ -464,3 +464,76 @@ class OrderCreateViewTests(APITestCase):
         self.assertEqual(self.product.stock, 10)
 
         self.assertEqual(CartItem.objects.filter(cart=self.cart).count(), 1)
+
+    def test_21(self):
+        """Cancelling an order restores stock for an inactive product."""
+
+        order = Order.objects.create(
+            user=self.user,
+            total_amount=Decimal("50.00"),
+            status=Order.Status.PENDING,
+        )
+
+        OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            unit_price=self.product.price,
+            quantity=2,
+        )
+
+        self.product.stock = 8
+        self.product.is_active = False
+        self.product.save(update_fields=["stock", "is_active"])
+
+        response = self.client.post(
+            f"{self.url}{order.id}/cancel/",
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        order.refresh_from_db()
+        self.product.refresh_from_db()
+
+        self.assertEqual(order.status, Order.Status.CANCELED)
+        self.assertFalse(self.product.is_active)
+        self.assertEqual(self.product.stock, 10)
+
+    def test_22(self):
+        """Cancelling an order restores stock when the store is inactive."""
+
+        order = Order.objects.create(
+            user=self.user,
+            total_amount=Decimal("50.00"),
+            status=Order.Status.PENDING,
+        )
+
+        OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            unit_price=self.product.price,
+            quantity=2,
+        )
+
+        self.product.stock = 8
+        self.product.save(update_fields=["stock"])
+
+        self.store.is_active = False
+        self.store.save(update_fields=["is_active"])
+
+        response = self.client.post(
+            f"{self.url}{order.id}/cancel/",
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        order.refresh_from_db()
+        self.product.refresh_from_db()
+        self.store.refresh_from_db()
+
+        self.assertEqual(order.status, Order.Status.CANCELED)
+        self.assertEqual(self.product.stock, 10)
+        self.assertFalse(self.store.is_active)

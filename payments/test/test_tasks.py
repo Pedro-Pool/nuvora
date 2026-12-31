@@ -10,7 +10,7 @@ from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from orders.models import Order
-from payments.models import Payment, PaymentOutbox
+from payments.models import Payment, PaymentOutbox, PaymentReconciliation
 from payments.service import (
     AsaasUnknownResultError,
     AsaasRequestRejectedError,
@@ -178,7 +178,7 @@ class CreateAsaasCheckoutTaskTest(TestCase):
 
     @patch('payments.tasks.create_asaas_checkout')
     def test_09(self, mock_create):
-        """Preserves payment cancellation when checkout is created."""
+        """Does not persist checkout when payment is canceled during request."""
 
         def create_checkout(payment):
             Payment.objects.filter(pk=payment.id).update(
@@ -203,10 +203,16 @@ class CreateAsaasCheckoutTaskTest(TestCase):
 
         self.assertEqual(
             self.payment.checkout_status,
-            Payment.CheckoutStatus.CREATED
+            Payment.CheckoutStatus.PROCESSING
         )
 
-        self.assertEqual(result['checkout_id'], 'checkout_123')
+        self.assertEqual(self.payment.provider_checkout_id, '')
+        self.assertEqual(self.payment.provider_checkout_url, '')
+
+        self.assertEqual(
+            result,
+            'Checkout attempt is no longer valid'
+        )
 
     @patch('payments.tasks.create_asaas_checkout')
     def test_10(self, mock_create):
@@ -274,6 +280,156 @@ class CreateAsaasCheckoutTaskTest(TestCase):
             'https://sandbox.asaas.com/checkout/123',
         )
         self.assertIsNone(self.payment.checkout_locked_until)
+
+    def test_12(self):
+        """Expired processing lease creates unknown checkout reconciliation."""
+        self.payment.checkout_status = Payment.CheckoutStatus.PROCESSING
+        self.payment.checkout_locked_until = timezone.now() - timedelta(minutes=1)
+        self.payment.save(update_fields=[
+            "checkout_status",
+            "checkout_locked_until",
+        ])
+
+        create_asaas_checkout_task(self.payment.id)
+
+        self.payment.refresh_from_db()
+
+        self.assertEqual(
+            self.payment.checkout_status,
+            Payment.CheckoutStatus.UNKNOWN,
+        )
+
+        reconciliation = PaymentReconciliation.objects.get(
+            payment=self.payment,
+            reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+            status=PaymentReconciliation.Status.PENDING,
+        )
+
+        self.assertIsNotNone(reconciliation)
+
+    def test_13(self):
+        """Unknown Asaas result creates reconciliation."""
+        with patch(
+                "payments.tasks.create_asaas_checkout",
+                side_effect=AsaasUnknownResultError("Unknown result"),
+        ):
+            create_asaas_checkout_task(self.payment.id)
+
+        self.payment.refresh_from_db()
+
+        self.assertEqual(
+            self.payment.checkout_status,
+            Payment.CheckoutStatus.UNKNOWN,
+        )
+
+        self.assertTrue(
+            PaymentReconciliation.objects.filter(
+                payment=self.payment,
+                reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+                status=PaymentReconciliation.Status.PENDING,
+            ).exists()
+        )
+
+    def test_14(self):
+        """Unexpected error creates reconciliation and is re-raised."""
+        with patch(
+                "payments.tasks.create_asaas_checkout",
+                side_effect=RuntimeError("Unexpected error"),
+        ):
+            with self.assertRaises(RuntimeError):
+                create_asaas_checkout_task(self.payment.id)
+
+        self.payment.refresh_from_db()
+
+        self.assertEqual(
+            self.payment.checkout_status,
+            Payment.CheckoutStatus.UNKNOWN,
+        )
+
+        self.assertTrue(
+            PaymentReconciliation.objects.filter(
+                payment=self.payment,
+                reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+                status=PaymentReconciliation.Status.PENDING,
+            ).exists()
+        )
+
+    def test_15(self):
+        """Existing pending reconciliation is not duplicated."""
+        self.payment.checkout_status = Payment.CheckoutStatus.UNKNOWN
+        self.payment.checkout_locked_until = None
+        self.payment.save(update_fields=[
+            "checkout_status",
+            "checkout_locked_until",
+        ])
+
+        PaymentReconciliation.objects.create(
+            payment=self.payment,
+            reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+            status=PaymentReconciliation.Status.PENDING,
+            description="Existing pending reconciliation.",
+        )
+
+        with patch("payments.tasks.create_asaas_checkout") as mock_create:
+            create_asaas_checkout_task(self.payment.id)
+
+        mock_create.assert_not_called()
+
+        self.assertEqual(
+            PaymentReconciliation.objects.filter(
+                payment=self.payment,
+                reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+                status=PaymentReconciliation.Status.PENDING,
+            ).count(),
+            1,
+        )
+
+    def test_16(self):
+        """Late successful result automatically resolves reconciliation."""
+        reconciliation = PaymentReconciliation.objects.create(
+            payment=self.payment,
+            reason=PaymentReconciliation.Reason.UNKNOWN_CHECKOUT,
+            status=PaymentReconciliation.Status.PENDING,
+            description="Checkout result was previously unknown.",
+        )
+
+        def create_checkout_after_lease_expiration(payment):
+            Payment.objects.filter(pk=payment.pk).update(
+                checkout_status=Payment.CheckoutStatus.UNKNOWN,
+                checkout_locked_until=None,
+            )
+
+            return {
+                "checkout_id": "checkout_late_success",
+                "checkout_url": "https://asaas.com/checkout/late-success",
+            }
+
+        with patch(
+                "payments.tasks.create_asaas_checkout",
+                side_effect=create_checkout_after_lease_expiration,
+        ):
+            create_asaas_checkout_task(self.payment.id)
+
+        self.payment.refresh_from_db()
+        reconciliation.refresh_from_db()
+
+        self.assertEqual(
+            self.payment.checkout_status,
+            Payment.CheckoutStatus.CREATED,
+        )
+
+        self.assertEqual(
+            self.payment.provider_checkout_id,
+            "checkout_late_success",
+        )
+
+        self.assertEqual(
+            reconciliation.status,
+            PaymentReconciliation.Status.RESOLVED,
+        )
+
+        self.assertIsNotNone(reconciliation.resolved_at)
+        self.assertIn("Automatically resolved", reconciliation.resolution_notes)
 
 class DispatchCheckoutOutboxTest(TestCase):
 
